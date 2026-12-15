@@ -1,13 +1,17 @@
-.PHONY: install test-offline lint up down
+.PHONY: install test-offline lint format up down
 
 install:
 	uv pip install -e ".[dev]"
 
 test-offline:
-	pytest -v --asyncio-mode=auto
+	uv run pytest -v
 
 lint:
-	ruff check src tests
+	uv run ruff check src tests
+
+format:
+	uv run ruff check --fix src tests
+	uv run ruff format src tests
 
 up:
 	docker compose up -d

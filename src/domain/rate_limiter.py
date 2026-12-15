@@ -4,10 +4,9 @@ import time
 
 class AdaptiveAIMDRateLimiter:
     """
-    Controlador de Backpressure dinâmico baseado na latência e erros (429/5xx)
-    de APIs downstream.
-    - Sucesso rápido (< latency_threshold_ms): aumenta janela aditivamente (+step).
-    - Lentidão ou erro: reduz janela multiplicativamente (* backoff_factor).
+    Dynamic backpressure controller based on downstream API latency and errors (429/5xx).
+    - Fast success (< latency_threshold_ms): increases rate additively (+step).
+    - High latency or error: reduces rate multiplicatively (* backoff_factor).
     """
 
     def __init__(
@@ -45,7 +44,9 @@ class AdaptiveAIMDRateLimiter:
                 wait_time = (1.0 - self._tokens) / self.rate
             await asyncio.sleep(wait_time)
 
-    async def record_outcome(self, latency_ms: float, is_throttled_or_error: bool) -> float:
+    async def record_outcome(
+        self, latency_ms: float, is_throttled_or_error: bool
+    ) -> float:
         async with self._lock:
             if is_throttled_or_error or latency_ms > self.latency_threshold_ms:
                 self.rate = max(self.min_rate, self.rate * self.multiplicative_factor)

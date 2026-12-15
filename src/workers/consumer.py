@@ -1,6 +1,7 @@
 import json
 import time
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 import asyncpg
 from botocore.exceptions import ClientError
@@ -9,14 +10,14 @@ from src.domain.rate_limiter import AdaptiveAIMDRateLimiter
 
 
 class DownstreamThrottledError(Exception):
-    """Sinaliza 429 / 503 da API externa para acionar backpressure AIMD."""
+    """Signals HTTP 429 / 503 responses from downstream APIs to trigger AIMD backpressure."""
 
 
 class IdempotentStreamConsumer:
     """
-    Consome mensagens do SQS, aplica backpressure adaptativo (AIMD),
-    deduplica efeitos colaterais no DynamoDB (ConditionExpression) e
-    protege o destino final contra zombie workers via fencing tokens.
+    Consumes messages from SQS, enforces adaptive AIMD backpressure, deduplicates
+    side effects in DynamoDB using conditional writes (attribute_not_exists),
+    and routes exhausted failures to the Dead-Letter Store.
     """
 
     def __init__(
@@ -53,22 +54,44 @@ class IdempotentStreamConsumer:
             await self.rate_limiter.acquire()
             body = json.loads(msg["Body"])
             receipt_handle = msg["ReceiptHandle"]
-            receive_count = int(msg.get("Attributes", {}).get("ApproximateReceiveCount", 1))
+            receive_count = int(
+                msg.get("Attributes", {}).get("ApproximateReceiveCount", 1)
+            )
 
             start = time.monotonic()
             try:
                 await self._handle_message(body)
                 latency_ms = (time.monotonic() - start) * 1000.0
-                await self.rate_limiter.record_outcome(latency_ms, is_throttled_or_error=False)
-                await self.sqs.delete_message(QueueUrl=self.queue_url, ReceiptHandle=receipt_handle)
+                await self.rate_limiter.record_outcome(
+                    latency_ms, is_throttled_or_error=False
+                )
+                await self.sqs.delete_message(
+                    QueueUrl=self.queue_url, ReceiptHandle=receipt_handle
+                )
                 processed += 1
-            except Exception as exc:
+            except (
+                DownstreamThrottledError,
+                ClientError,
+                TimeoutError,
+                ConnectionError,
+            ) as exc:
                 latency_ms = (time.monotonic() - start) * 1000.0
-                await self.rate_limiter.record_outcome(latency_ms, is_throttled_or_error=True)
+                await self.rate_limiter.record_outcome(
+                    latency_ms, is_throttled_or_error=True
+                )
 
                 if receive_count >= self.max_retries:
                     await self._move_to_dead_letter(body, str(exc))
-                    await self.sqs.delete_message(QueueUrl=self.queue_url, ReceiptHandle=receipt_handle)
+                    await self.sqs.delete_message(
+                        QueueUrl=self.queue_url, ReceiptHandle=receipt_handle
+                    )
+                else:
+                    # Reset visibility timeout immediately so retries do not stall for 30s
+                    await self.sqs.change_message_visibility(
+                        QueueUrl=self.queue_url,
+                        ReceiptHandle=receipt_handle,
+                        VisibilityTimeout=0,
+                    )
 
         return processed
 
@@ -77,7 +100,7 @@ class IdempotentStreamConsumer:
         aggregate_id = event["aggregate_id"]
         fencing_token = int(event["fencing_token"])
 
-        # 1. Deduplicação atômica no DynamoDB (Exactly-Once Side Effect)
+        # 1. Atomic deduplication in DynamoDB (Exactly-Once side effect guarantee)
         try:
             await self.ddb.put_item(
                 TableName=self.dedup_table_name,
@@ -90,26 +113,35 @@ class IdempotentStreamConsumer:
             )
         except ClientError as err:
             if err.response["Error"]["Code"] == "ConditionalCheckFailedException":
-                # Evento já processado com sucesso anteriormente -> idempotent no-op
+                # Event already processed successfully -> idempotent no-op
                 return
             raise
 
-        # 2. Chamada ao sistema externo / ERP legado (sujeito a falhas/latência)
+        # 2. Invoke external downstream system / legacy ERP (subject to latency & throttling)
         try:
             await self.downstream_sink(event)
         except Exception:
-            # Faz rollback da trava no DynamoDB para permitir retry legítimo
+            # Roll back DynamoDB deduplication lock to allow legitimate retry
             await self.ddb.delete_item(
                 TableName=self.dedup_table_name,
                 Key={"event_id": {"S": event_id}},
             )
             raise
 
-    async def _move_to_dead_letter(self, event: dict[str, Any], error_reason: str) -> None:
+    async def _move_to_dead_letter(
+        self, event: dict[str, Any], error_reason: str
+    ) -> None:
         async with self.pool.acquire() as conn:
             await conn.execute(
                 """
-                INSERT INTO dead_letter_events (event_id, aggregate_id, event_type, fencing_token, payload, error_reason)
+                INSERT INTO dead_letter_events (
+                    event_id,
+                    aggregate_id,
+                    event_type,
+                    fencing_token,
+                    payload,
+                    error_reason
+                )
                 VALUES ($1::uuid, $2, $3, $4, $5::jsonb, $6)
                 """,
                 event["event_id"],

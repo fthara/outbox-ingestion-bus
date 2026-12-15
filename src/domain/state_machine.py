@@ -27,7 +27,7 @@ class StaleFencingTokenError(Exception):
         )
 
 
-# Grafo direcionado acíclico (com estados terminais) determinístico
+# Deterministic directed transition graph (with terminal states)
 ALLOWED_TRANSITIONS: dict[OrderState, set[OrderState]] = {
     OrderState.NONE: {OrderState.CREATED},
     OrderState.CREATED: {OrderState.AUTHORIZED, OrderState.CANCELLED},
@@ -47,9 +47,9 @@ def validate_transition(
     incoming_token: int | None = None,
 ) -> int:
     """
-    Valida a transição determinística e calcula o próximo fencing token monotônico.
-    Se incoming_token for fornecido (ex: replay ou consumer distribuído), bloqueia
-    qualquer worker atrasado (zombie writer).
+    Validates the deterministic transition and calculates the next monotonic fencing token.
+    If incoming_token is provided (e.g., replay or distributed consumer), it blocks
+    any stale worker (zombie writer).
     """
     if incoming_token is not None and incoming_token <= current_token:
         raise StaleFencingTokenError(current_token, incoming_token, aggregate_id)
@@ -57,4 +57,4 @@ def validate_transition(
     if target_state not in ALLOWED_TRANSITIONS[current_state]:
         raise InvalidStateTransitionError(current_state, target_state, aggregate_id)
 
-    return (incoming_token if incoming_token is not None else current_token + 1)
+    return incoming_token if incoming_token is not None else current_token + 1
